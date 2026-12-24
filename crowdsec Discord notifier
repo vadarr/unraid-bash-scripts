@@ -1,0 +1,47 @@
+#!/bin/bash
+# --- CONFIGURATION ---
+WEBHOOK_URL=
+CROWDSEC_CONTAINER="crowdsec"
+BOUNCER_CONTAINER="crowdsec-cloudflare-bouncer"
+HOST_NAME=$(hostname)
+
+# --- 1. CONTAINER HEALTH CHECK ---
+CS_STATUS=$(docker inspect -f '{{.State.Status}}' "$CROWDSEC_CONTAINER" 2>/dev/null || echo "missing")
+BN_STATUS=$(docker inspect -f '{{.State.Status}}' "$BOUNCER_CONTAINER" 2>/dev/null || echo "missing")
+
+if [[ "$CS_STATUS" == "running" && "$BN_STATUS" == "running" ]]; then
+    HEALTH_ICON="✅"
+else
+    HEALTH_ICON="⚠️"
+fi
+
+# --- 2. BOUNCER LAST PULL ---
+BOUNCER_INFO=$(docker exec "$CROWDSEC_CONTAINER" cscli bouncers list -o raw 2>/dev/null | tail -n +2 | awk -F',' '{print $1 " (Valid: " $5 ", Last Pull: " $4 ")"}')
+[ -z "$BOUNCER_INFO" ] && BOUNCER_INFO="Unable to query bouncers"
+
+# --- 3. ACTIVE DECISIONS & 7-DAY ALERTS ---
+ACTIVE_DECISIONS=$(docker exec "$CROWDSEC_CONTAINER" cscli decisions list -a -o raw 2>/dev/null | tail -n +2 | wc -l)
+WEEKLY_ALERTS=$(docker exec "$CROWDSEC_CONTAINER" cscli alerts list --since 168h -l 0 -o raw 2>/dev/null | tail -n +2)
+
+if [ -z "$WEEKLY_ALERTS" ]; then
+    ALERT_COUNT=0
+    TOP_SCENARIOS="None"
+else
+    ALERT_COUNT=$(echo "$WEEKLY_ALERTS" | wc -l)
+    TOP_SCENARIOS=$(echo "$WEEKLY_ALERTS" | awk -F',' '{print $3}' | sort | uniq -c | sort -nr | head -n 5 | awk '{print "• " $2 " (" $1 ")"}')
+fi
+
+# --- 4. FORMAT & SEND TO DISCORD ---
+MESSAGE="${HEALTH_ICON} **CrowdSec Weekly Digest — ${HOST_NAME}**
+**Containers:** \`${CROWDSEC_CONTAINER}\`: ${CS_STATUS} | \`${BOUNCER_CONTAINER}\`: ${BN_STATUS}
+**Bouncer:** ${BOUNCER_INFO}
+**Active Decisions:** ${ACTIVE_DECISIONS}
+**Alerts (Last 7 Days):** ${ALERT_COUNT}
+
+**Top Triggered Scenarios:**
+${TOP_SCENARIOS}"
+
+PAYLOAD=$(jq -n --arg content "$MESSAGE" '{content: $content}')
+
+curl -s -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$WEBHOOK_URL" > /dev/null
+echo "CrowdSec digest sent to Discord."
