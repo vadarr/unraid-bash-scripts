@@ -1,0 +1,22 @@
+#!/bin/bash
+CONTAINER="Unraid-Cloudflared-Tunnel"
+LOCK_FILE="/tmp/cloudflared_updating.lock"
+
+# Prevent the 5-minute watchdog from logging a false crash during planned maintenance
+touch "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Restarting $CONTAINER to pull latest cloudflared binary..."
+docker restart "$CONTAINER" >/dev/null
+
+# Allow time for entrypoint binary download and tunnel registration
+sleep 10
+
+STATUS=$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null)
+if [ "$STATUS" = "running" ]; then
+  VERSION_LINE=$(docker logs --tail 25 "$CONTAINER" 2>&1 | grep -iE "version|Starting tunnel" | tail -n 1)
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Update complete ($VERSION_LINE)."
+else
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: $CONTAINER status is '$STATUS' after restart."
+  exit 1
+fi
