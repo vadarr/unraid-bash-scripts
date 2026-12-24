@@ -1,0 +1,31 @@
+#!/bin/bash
+# Configuration
+CONTAINER_NAME="<container name>"          # Exact name of your MariaDB Docker container
+DB_USER="<username>"
+DB_PASS="<password>"
+BACKUP_DIR="/mnt/user/backups/mariadb"
+RETENTION_DAYS=14                 # Delete backups older than this many days
+BINLOG_DAYS=7                     # Purge binary logs older than this many days
+
+DATE=$(date +%Y-%m-%d_%H%M)
+mkdir -p "$BACKUP_DIR"
+
+echo "=== Starting MariaDB Maintenance ($DATE) ==="
+
+# 1. Check, auto-repair, and optimize all databases
+echo "Running mariadb-check (repair & optimize)..."
+docker exec "$CONTAINER_NAME" mariadb-check -u"$DB_USER" -p"$DB_PASS" --auto-repair --optimize --all-databases --silent
+
+# 2. Purge old binary logs (frees up appdata/cache space if binlogs are enabled)
+echo "Purging binary logs older than $BINLOG_DAYS days..."
+docker exec "$CONTAINER_NAME" mariadb -u"$DB_USER" -p"$DB_PASS" -e "PURGE BINARY LOGS BEFORE NOW() - INTERVAL $BINLOG_DAYS DAY;" 2>/dev/null || echo "Binary logging not enabled or skipped."
+
+# 3. Dump and compress all databases
+echo "Creating compressed backup..."
+docker exec "$CONTAINER_NAME" mariadb-dump -u"$DB_USER" -p"$DB_PASS" --all-databases --single-transaction --quick | gzip > "$BACKUP_DIR/mariadb_backup_$DATE.sql.gz"
+
+# 4. Clean up old backups
+echo "Removing backups older than $RETENTION_DAYS days..."
+find "$BACKUP_DIR" -type f -name "mariadb_backup_*.sql.gz" -mtime +$RETENTION_DAYS -delete
+
+echo "=== Maintenance Complete ==="
