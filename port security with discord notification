@@ -1,0 +1,168 @@
+#!/bin/bash
+set -uo pipefail
+
+# ==============================================================================
+# Unraid Security Audit Script (Baseline Diff + Single-Line Notify)
+# ==============================================================================
+BASELINE_DIR="/mnt/user/appdata/security-audit"
+LOG_FILE="$BASELINE_DIR/audit.log"
+PORTS_BASELINE="$BASELINE_DIR/ports.baseline"
+KEYS_BASELINE="$BASELINE_DIR/ssh_keys.baseline"
+DOCKER_BASELINE="$BASELINE_DIR/docker_priv.baseline"
+
+# Set to 1 (or pass --refresh) to overwrite baselines with the current state
+REFRESH_BASELINE="${REFRESH_BASELINE:-0}"
+if [[ "${1:-}" == "--refresh" ]]; then
+  REFRESH_BASELINE=1
+fi
+
+# Optional: Discord webhook URL (leave blank to use Unraid notifications only)
+DISCORD_WEBHOOK=""
+
+mkdir -p "$BASELINE_DIR"
+ALERTS=()
+
+log_msg() {
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+write_baseline() {
+  local content="$1"
+  local file="$2"
+  if [[ -n "$content" ]]; then
+    printf "%s\n" "$content" > "$file"
+  else
+    : > "$file"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 1. Listening Ports Check (Excludes ephemeral UDP >= 32768 for Plex/Connect/Tailscale)
+# ------------------------------------------------------------------------------
+get_filtered_ports() {
+  ss -tulnp | awk '
+    NR == 1 { next }
+    {
+      proto = $1
+      local_ep = $5
+      port = local_ep
+      sub(/.*:/, "", port)
+
+      proc = "kernel"
+      if (match($0, /users:\(\("[^"]+"/)) {
+        proc = substr($0, RSTART + 9, RLENGTH - 10)
+      }
+
+      # Filter ephemeral UDP port churn from Plex, Unraid Connect, and Tailscale
+      if (proto == "udp" && (port + 0) >= 32768 && proc ~ /^(Plex Media Serv|node|tailscaled)/) {
+        next
+      }
+
+      printf "%s %s (%s)\n", proto, local_ep, proc
+    }
+  ' | sort -u
+}
+
+CURRENT_PORTS=$(get_filtered_ports)
+
+if [[ "$REFRESH_BASELINE" -eq 1 || ! -f "$PORTS_BASELINE" ]]; then
+  write_baseline "$CURRENT_PORTS" "$PORTS_BASELINE"
+  log_msg "Listening ports baseline refreshed ($(printf "%s\n" "$CURRENT_PORTS" | wc -l) entries)."
+else
+  NEW_PORTS=$(comm -13 "$PORTS_BASELINE" <(printf "%s\n" "$CURRENT_PORTS"))
+  if [[ -n "$NEW_PORTS" ]]; then
+    FORMATTED_PORTS=$(printf "%s\n" "$NEW_PORTS" | paste -sd ", " -)
+    ALERTS+=("New listening ports: $FORMATTED_PORTS")
+    log_msg "ALERT - New listening ports detected: $FORMATTED_PORTS"
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 2. SSH authorized_keys Integrity Check
+# ------------------------------------------------------------------------------
+get_key_hashes() {
+  for f in /root/.ssh/authorized_keys /boot/config/ssh/root/authorized_keys; do
+    if [[ -f "$f" ]]; then
+      sha256sum "$f"
+    fi
+  done | sort
+}
+
+CURRENT_KEYS=$(get_key_hashes)
+
+if [[ "$REFRESH_BASELINE" -eq 1 || ! -f "$KEYS_BASELINE" ]]; then
+  write_baseline "$CURRENT_KEYS" "$KEYS_BASELINE"
+  log_msg "SSH authorized_keys baseline refreshed."
+else
+  if [[ "$CURRENT_KEYS" != "$(cat "$KEYS_BASELINE")" ]]; then
+    ALERTS+=("SSH authorized_keys file changed")
+    log_msg "ALERT - SSH authorized_keys hash mismatch."
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Legacy Insecure Services Check (Telnet / FTP)
+# ------------------------------------------------------------------------------
+if printf "%s\n" "$CURRENT_PORTS" | grep -Eq ':(21|23) \('; then
+  ALERTS+=("Insecure service listening on port 21 (FTP) or 23 (Telnet)")
+  log_msg "ALERT - Telnet or FTP port detected."
+fi
+
+# ------------------------------------------------------------------------------
+# 4. Privileged / Docker-Socket Containers Baseline Diff
+# ------------------------------------------------------------------------------
+get_priv_containers() {
+  if command -v docker >/dev/null 2>&1; then
+    docker ps -q | xargs -r docker inspect --format '
+      {{- .Name -}}
+      {{- if .HostConfig.Privileged }} [privileged]{{ end -}}
+      {{- range .Mounts }}{{ if eq .Source "/var/run/docker.sock" }} [docker.sock]{{ end }}{{ end -}}
+    ' | sed 's|^/||' | grep -E '\[(privileged|docker\.sock)\]' | sort -u
+  fi
+}
+
+CURRENT_DOCKER=$(get_priv_containers)
+
+if [[ "$REFRESH_BASELINE" -eq 1 || ! -f "$DOCKER_BASELINE" ]]; then
+  write_baseline "$CURRENT_DOCKER" "$DOCKER_BASELINE"
+  log_msg "Docker privileged/socket baseline refreshed."
+else
+  NEW_DOCKER=$(comm -13 "$DOCKER_BASELINE" <(printf "%s\n" "$CURRENT_DOCKER"))
+  if [[ -n "$NEW_DOCKER" ]]; then
+    FORMATTED_DOCKER=$(printf "%s\n" "$NEW_DOCKER" | paste -sd ", " -)
+    ALERTS+=("New privileged/docker.sock container: $FORMATTED_DOCKER")
+    log_msg "ALERT - New privileged/docker.sock container: $FORMATTED_DOCKER"
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 5. Failed SSH / WebGUI Logins (Today's Syslog Entries)
+# ------------------------------------------------------------------------------
+TODAY_REGEX=$(date '+%b %e')
+FAILED_LOGINS=$(grep -E "^${TODAY_REGEX}.*(sshd|nginx).*(Failed password|Invalid user|authentication failure)" /var/log/syslog 2>/dev/null | wc -l)
+
+if [[ "$FAILED_LOGINS" -gt 5 ]]; then
+  ALERTS+=("$FAILED_LOGINS failed login attempts in syslog today")
+  log_msg "ALERT - $FAILED_LOGINS failed login attempts detected today."
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Send Single-Line Unraid Notification (Prevents Newline Truncation)
+# ------------------------------------------------------------------------------
+if [[ ${#ALERTS[@]} -gt 0 ]]; then
+  SINGLE_LINE_MSG=$(printf "%s | " "${ALERTS[@]}" | sed 's/ | $//' | tr '\n\r' ' ')
+
+  /usr/local/emhttp/webGui/scripts/notify \
+    -e "Security Audit" \
+    -s "Unraid Security Audit Alert" \
+    -d "$SINGLE_LINE_MSG" \
+    -i "warning"
+
+  if [[ -n "$DISCORD_WEBHOOK" ]]; then
+    curl -s -H "Content-Type: application/json" \
+      -d "{\"content\": \"**Unraid Security Audit Alert:** $SINGLE_LINE_MSG\"}" \
+      "$DISCORD_WEBHOOK" >/dev/null
+  fi
+else
+  log_msg "Security audit passed with zero anomalies."
+fi
