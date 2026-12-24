@@ -1,0 +1,74 @@
+#!/bin/bash
+# Description: Keeps critical Docker containers alive, dumps crash logs, and notifies on restart.
+
+# --- CONFIGURATION ---
+CONTAINERS=(
+    "Unraid-Cloudflared-Tunnel"
+    "authelia"
+    "crowdsec"
+    "crowdsec-cloudflare-bouncer"
+)
+LOG_BASE_DIR="/mnt/user/appdata/docker-crash-logs"
+LOG_LINES=200        # Number of recent log lines to capture
+MAX_LOG_FILES=20     # Automatically prune older crash logs per container
+CLOUDFLARED_LOCK="/tmp/cloudflared_updating.lock"
+# ---------------------
+
+for CONTAINER_NAME in "${CONTAINERS[@]}"; do
+    # Check if the container exists
+    if ! docker ps -a --format '{{.Names}}' | grep -Eq "^${CONTAINER_NAME}\$"; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - ERROR: Container '$CONTAINER_NAME' does not exist."
+        /usr/local/emhttp/webGui/scripts/notify -e "Unraid Server Error" -s "Docker Monitor Failed" -d "Container '$CONTAINER_NAME' not found." -i "alert"
+        continue
+    fi
+
+    # Skip Unraid-Cloudflared-Tunnel while the weekly update script is intentionally restarting it
+    if [ "$CONTAINER_NAME" = "Unraid-Cloudflared-Tunnel" ] && [ -f "$CLOUDFLARED_LOCK" ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - Skipping $CONTAINER_NAME (scheduled update in progress)."
+        continue
+    fi
+
+    # Check container state and whether it is caught in a restart loop
+    STATE=$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null)
+    RESTARTING=$(docker inspect -f '{{.State.Restarting}}' "$CONTAINER_NAME" 2>/dev/null)
+
+    if [ "$STATE" = "running" ] && [ "$RESTARTING" = "false" ]; then
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - $CONTAINER_NAME is running normally."
+    else
+        TIMESTAMP=$(date '+%Y-%m-%d_%H-%M-%S')
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - $CONTAINER_NAME is DOWN (State: $STATE, Restarting: $RESTARTING)! Capturing logs and attempting to restart..."
+
+        # Ensure container-specific log directory exists
+        LOG_DIR="${LOG_BASE_DIR}/${CONTAINER_NAME}"
+        mkdir -p "$LOG_DIR"
+        LOG_FILE="${LOG_DIR}/crash_${TIMESTAMP}.log"
+
+        # Grab container exit diagnostics
+        EXIT_CODE=$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null)
+        OOM_KILLED=$(docker inspect -f '{{.State.OOMKilled}}' "$CONTAINER_NAME" 2>/dev/null)
+        FINISHED_AT=$(docker inspect -f '{{.State.FinishedAt}}' "$CONTAINER_NAME" 2>/dev/null)
+
+        # Write diagnostics and container logs (including stderr via 2>&1) to the file
+        {
+            echo "=== Crash Report: $CONTAINER_NAME ==="
+            echo "Detected At : $(date '+%Y-%m-%d %H:%M:%S')"
+            echo "State       : $STATE (Restarting: $RESTARTING)"
+            echo "Finished At : $FINISHED_AT"
+            echo "Exit Code   : $EXIT_CODE"
+            echo "OOM Killed  : $OOM_KILLED"
+            echo "=== Last $LOG_LINES Log Lines ==="
+            docker logs --tail "$LOG_LINES" "$CONTAINER_NAME" 2>&1
+        } > "$LOG_FILE"
+
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - Crash log saved to $LOG_FILE (Exit Code: $EXIT_CODE, OOM: $OOM_KILLED)"
+
+        # Keep only the most recent log files for this container
+        ls -1t "${LOG_DIR}"/crash_*.log 2>/dev/null | tail -n +$((MAX_LOG_FILES + 1)) | xargs -r rm -f
+
+        # Restart the container (handles both stopped containers and restart loops)
+        docker restart "$CONTAINER_NAME" >/dev/null
+
+        # Send a notification to the Unraid web interface/connected apps
+        /usr/local/emhttp/webGui/scripts/notify -e "Unraid Server Notice" -s "Docker Restarted: $CONTAINER_NAME" -d "$CONTAINER_NAME was down (State: $STATE, Exit: $EXIT_CODE, OOM: $OOM_KILLED) and was restarted. Log saved to $LOG_FILE." -i "warning"
+    fi
+done
