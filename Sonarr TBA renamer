@@ -1,0 +1,167 @@
+#!/bin/bash
+#description=Automatically refreshes and renames Sonarr TBA episodes, then triggers targeted Plex folder scans.
+
+set -uo pipefail
+
+# --- Sonarr Configuration ---
+SONARR_URL="http://127.0.0.1:8989"   # Your Sonarr URL (no trailing slash)
+API_KEY="<api key>"        # Settings > General > API Key
+
+# --- Plex Configuration ---
+TRIGGER_PLEX_SCAN=true               # Set to false to disable Plex scanning
+PLEX_URL="http://127.0.0.1:32400"    # Your Plex URL (no trailing slash)
+PLEX_TOKEN="<token>"         # Your X-Plex-Token
+PLEX_TV_SECTION_ID="2"               # Your TV Shows library section ID
+
+# --- Path Mapping (Sonarr Container Path -> Plex Container Path) ---
+# Match how each container sees your TV root folder (no trailing slash).
+# If both containers use the exact same internal path, leave both blank.
+SONARR_ROOT_PREFIX="/data/media/shows"
+PLEX_ROOT_PREFIX="/shows"
+
+# --- Script Behavior ---
+DRY_RUN=false                         # Set to false to actually rename files and scan Plex
+UNRAID_NOTIFY=true                   # Send an Unraid notification when files are renamed
+COMMAND_TIMEOUT=60                   # Max seconds to wait per Sonarr command
+
+# --- Pre-flight checks ---
+for cmd in curl jq; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: '$cmd' is required but not installed."
+    exit 1
+  fi
+done
+
+api_get() {
+  curl -sS --fail -H "X-Api-Key: $API_KEY" "${SONARR_URL}/api/v3/$1"
+}
+
+api_post() {
+  curl -sS --fail -X POST \
+    -H "X-Api-Key: $API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$2" \
+    "${SONARR_URL}/api/v3/$1"
+}
+
+wait_for_command() {
+  local cmd_id="$1"
+  local elapsed=0
+  while (( elapsed < COMMAND_TIMEOUT )); do
+    local status
+    status=$(api_get "command/${cmd_id}" | jq -r '.status // "unknown"')
+    if [[ "$status" == "completed" ]]; then
+      return 0
+    elif [[ "$status" == "failed" || "$status" == "aborted" ]]; then
+      return 1
+    fi
+    sleep 2
+    (( elapsed += 2 ))
+  done
+  return 1
+}
+
+map_to_plex_path() {
+  local path="$1"
+  if [[ -n "$SONARR_ROOT_PREFIX" ]]; then
+    echo "${path/#$SONARR_ROOT_PREFIX/$PLEX_ROOT_PREFIX}"
+  else
+    echo "$path"
+  fi
+}
+
+echo "Scanning Sonarr at ${SONARR_URL} (DRY_RUN=${DRY_RUN})..."
+
+series_json=$(api_get "series") || { echo "ERROR: Failed to reach Sonarr API."; exit 1; }
+renamed_total=0
+renamed_log=""
+renamed_series_paths=()
+
+# Loop through every series
+while IFS=$'\t' read -r series_id series_title series_path; do
+  # Find episode files with standalone "TBA" in the filename
+  tba_file_ids=$(api_get "episodefile?seriesId=${series_id}" | jq -r '
+    .[]
+    | select(.relativePath | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i"))
+    | .id
+  ')
+
+  [[ -z "$tba_file_ids" ]] && continue
+
+  echo "Found TBA episode(s) in: ${series_title} (Series ID: ${series_id})"
+
+  # Trigger RefreshSeries and wait for TVDB metadata update
+  cmd_id=$(api_post "command" "{\"name\":\"RefreshSeries\",\"seriesId\":${series_id}}" | jq -r '.id // empty')
+  if [[ -n "$cmd_id" ]]; then
+    echo "  Waiting for series refresh (Command ID: ${cmd_id})..."
+    wait_for_command "$cmd_id" || echo "  WARNING: Refresh timed out or failed; checking rename preview anyway."
+  fi
+
+  # Check Sonarr's rename preview for this series
+  rename_preview=$(api_get "rename?seriesId=${series_id}")
+
+  # Filter rename candidates to only our TBA file IDs whose newPath no longer says TBA
+  ids_json=$(echo "$tba_file_ids" | jq -R . | jq -s 'map(tonumber)')
+  ready_files=$(echo "$rename_preview" | jq -c --argjson ids "$ids_json" '
+    [ .[]
+      | select(.episodeFileId as $fid | $ids | index($fid))
+      | select(.newPath | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i") | not)
+    ]
+  ')
+
+  count=$(echo "$ready_files" | jq 'length')
+  if (( count == 0 )); then
+    echo "  No updated titles available yet."
+    continue
+  fi
+
+  # Log planned/executed renames
+  while IFS=$'\t' read -r old_path new_path; do
+    echo "  Rename: ${old_path} -> ${new_path}"
+    renamed_log+="${series_title}: $(basename "$new_path")"$'\n'
+  done < <(echo "$ready_files" | jq -r '.[] | [.existingPath, .newPath] | @tsv')
+
+  if [[ "$DRY_RUN" == "false" ]]; then
+    file_ids_to_rename=$(echo "$ready_files" | jq -c '[.[].episodeFileId]')
+    rename_cmd_id=$(api_post "command" "{\"name\":\"RenameFiles\",\"seriesId\":${series_id},\"files\":${file_ids_to_rename}}" | jq -r '.id // empty')
+    echo "  Triggered rename for ${count} file(s) (Command ID: ${rename_cmd_id:-unknown})."
+    if [[ -n "$rename_cmd_id" ]]; then
+      wait_for_command "$rename_cmd_id" || echo "  WARNING: Rename command timed out or failed."
+    fi
+  else
+    echo "  [DRY RUN] Would rename ${count} file(s)."
+  fi
+
+  renamed_series_paths+=("$series_path")
+  (( renamed_total += count ))
+done < <(echo "$series_json" | jq -r '.[] | [.id, .title, .path] | @tsv')
+
+echo "Done. Total files ready/renamed: ${renamed_total}"
+
+# Trigger targeted Plex partial scan for each renamed show folder
+if [[ "$TRIGGER_PLEX_SCAN" == "true" && "${#renamed_series_paths[@]}" -gt 0 ]]; then
+  for sonarr_path in "${renamed_series_paths[@]}"; do
+    plex_path=$(map_to_plex_path "$sonarr_path")
+    if [[ "$DRY_RUN" == "false" ]]; then
+      echo "Triggering targeted Plex scan for: ${plex_path}"
+      if curl -sS --fail --get \
+        -H "X-Plex-Token: ${PLEX_TOKEN}" \
+        --data-urlencode "path=${plex_path}" \
+        "${PLEX_URL}/library/sections/${PLEX_TV_SECTION_ID}/refresh" >/dev/null; then
+        echo "  Plex partial scan triggered."
+      else
+        echo "  WARNING: Failed to trigger Plex scan for ${plex_path}"
+      fi
+    else
+      echo "[DRY RUN] Would trigger Plex partial scan for: ${plex_path}"
+    fi
+  done
+fi
+
+if [[ "$DRY_RUN" == "false" && "$UNRAID_NOTIFY" == "true" && "$renamed_total" -gt 0 ]]; then
+  /usr/local/emhttp/webGui/scripts/notify \
+    -e "Sonarr TBA Renamer" \
+    -s "Renamed ${renamed_total} TBA episode(s)" \
+    -d "$renamed_log" \
+    -i "normal"
+fi
