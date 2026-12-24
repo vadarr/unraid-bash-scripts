@@ -1,0 +1,172 @@
+#!/bin/bash
+#description=Audits Radarr movies for missing metadata, refreshes and renames them, then triggers targeted Plex folder scans.
+
+set -uo pipefail
+
+# --- Radarr Configuration ---
+RADARR_URL="http://127.0.0.1:7878"   # Your Radarr URL (no trailing slash)
+API_KEY="YOUR_RADARR_API_KEY"        # Settings > General > API Key
+
+# --- Plex Configuration ---
+TRIGGER_PLEX_SCAN=true               # Set to false to disable Plex scanning
+PLEX_URL="http://127.0.0.1:32400"    # Your Plex URL (no trailing slash)
+PLEX_TOKEN="YOUR_PLEX_TOKEN"         # Your X-Plex-Token
+PLEX_MOVIES_SECTION_ID="1"           # Your Movies library section ID
+
+# --- Path Mapping (Radarr Container Path -> Plex Container Path) ---
+# Match how each container sees your Movies root folder (no trailing slash).
+# If both containers use the exact same internal path, leave both blank.
+RADARR_ROOT_PREFIX="/data/media/movies"
+PLEX_ROOT_PREFIX="/movies"
+
+# --- Script Behavior ---
+ONLY_WITH_FILES=true                 # true = only audit movies you actually have on disk
+DRY_RUN=true                         # Set to false to actually refresh, rename, and scan Plex
+UNRAID_NOTIFY=true                   # Send an Unraid notification with the audit/rename summary
+COMMAND_TIMEOUT=60                   # Max seconds to wait per Radarr command
+
+# --- Pre-flight checks ---
+for cmd in curl jq; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: '$cmd' is required but not installed."
+    exit 1
+  fi
+done
+
+api_get() {
+  curl -sS --fail -H "X-Api-Key: $API_KEY" "${RADARR_URL}/api/v3/$1"
+}
+
+api_post() {
+  curl -sS --fail -X POST \
+    -H "X-Api-Key: $API_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$2" \
+    "${RADARR_URL}/api/v3/$1"
+}
+
+wait_for_command() {
+  local cmd_id="$1"
+  local elapsed=0
+  while (( elapsed < COMMAND_TIMEOUT )); do
+    local status
+    status=$(api_get "command/${cmd_id}" | jq -r '.status // "unknown"')
+    if [[ "$status" == "completed" ]]; then
+      return 0
+    elif [[ "$status" == "failed" || "$status" == "aborted" ]]; then
+      return 1
+    fi
+    sleep 2
+    (( elapsed += 2 ))
+  done
+  return 1
+}
+
+map_to_plex_path() {
+  local path="$1"
+  if [[ -n "$RADARR_ROOT_PREFIX" ]]; then
+    echo "${path/#$RADARR_ROOT_PREFIX/$PLEX_ROOT_PREFIX}"
+  else
+    echo "$path"
+  fi
+}
+
+echo "Auditing Radarr at ${RADARR_URL} (DRY_RUN=${DRY_RUN}, ONLY_WITH_FILES=${ONLY_WITH_FILES})..."
+
+movies_json=$(api_get "movie") || { echo "ERROR: Failed to reach Radarr API."; exit 1; }
+
+flagged_total=0
+renamed_total=0
+notify_log=""
+plex_scan_paths=()
+
+# Identify movies missing overview, poster, IMDb ID, year, or containing TBA in filename
+while IFS=$'\t' read -r movie_id movie_title movie_path reasons; do
+  (( flagged_total += 1 ))
+  echo "Flagged: ${movie_title} (ID: ${movie_id}) | Missing: ${reasons}"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "  [DRY RUN] Would trigger RefreshMovie, check renames, and scan Plex folder."
+    notify_log+="${movie_title} (${reasons})"$'\n'
+    plex_scan_paths+=("$movie_path")
+    continue
+  fi
+
+  # Trigger RefreshMovie and wait for TMDb metadata update
+  cmd_id=$(api_post "command" "{\"name\":\"RefreshMovie\",\"movieIds\":[${movie_id}]}" | jq -r '.id // empty')
+  if [[ -n "$cmd_id" ]]; then
+    echo "  Waiting for movie refresh (Command ID: ${cmd_id})..."
+    wait_for_command "$cmd_id" || echo "  WARNING: Refresh timed out or failed."
+  fi
+
+  # Check if Radarr now wants to rename the movie file
+  rename_preview=$(api_get "rename?movieId=${movie_id}")
+  rename_count=$(echo "$rename_preview" | jq 'length')
+
+  if (( rename_count > 0 )); then
+    while IFS=$'\t' read -r old_path new_path; do
+      echo "  Rename: ${old_path} -> ${new_path}"
+      notify_log+="${movie_title}: renamed to $(basename "$new_path")"$'\n'
+    done < <(echo "$rename_preview" | jq -r '.[] | [.existingPath, .newPath] | @tsv')
+
+    file_ids=$(echo "$rename_preview" | jq -c '[.[].movieFileId]')
+    rename_cmd_id=$(api_post "command" "{\"name\":\"RenameFiles\",\"movieId\":${movie_id},\"files\":${file_ids}}" | jq -r '.id // empty')
+    if [[ -n "$rename_cmd_id" ]]; then
+      wait_for_command "$rename_cmd_id" || echo "  WARNING: Rename command timed out or failed."
+    fi
+    (( renamed_total += rename_count ))
+  else
+    notify_log+="${movie_title}: refreshed (${reasons})"$'\n'
+  fi
+
+  plex_scan_paths+=("$movie_path")
+done < <(echo "$movies_json" | jq -r --argjson only_files "$ONLY_WITH_FILES" '
+  .[]
+  | select(($only_files | not) or .hasFile == true)
+  | {
+      id,
+      title,
+      path,
+      reasons: (
+        []
+        + (if ((.overview // "") | length) == 0 then ["overview"] else [] end)
+        + (if ([.images[]? | select(.coverType == "poster")] | length) == 0 then ["poster"] else [] end)
+        + (if ((.imdbId // "") | length) == 0 then ["imdbId"] else [] end)
+        + (if (.year // 0) == 0 then ["year"] else [] end)
+        + (if ((.movieFile.relativePath // "") | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i")) then ["TBA filename"] else [] end)
+      )
+    }
+  | select((.reasons | length) > 0)
+  | [.id, .title, .path, (.reasons | join(", "))]
+  | @tsv
+')
+
+echo "Done. Flagged: ${flagged_total} | Renamed: ${renamed_total}"
+
+# Trigger targeted Plex partial scan for each refreshed/renamed movie folder
+if [[ "$TRIGGER_PLEX_SCAN" == "true" && "${#plex_scan_paths[@]}" -gt 0 ]]; then
+  for radarr_path in "${plex_scan_paths[@]}"; do
+    plex_path=$(map_to_plex_path "$radarr_path")
+    if [[ "$DRY_RUN" == "false" ]]; then
+      echo "Triggering targeted Plex scan for: ${plex_path}"
+      if curl -sS --fail --get \
+        -H "X-Plex-Token: ${PLEX_TOKEN}" \
+        --data-urlencode "path=${plex_path}" \
+        "${PLEX_URL}/library/sections/${PLEX_MOVIES_SECTION_ID}/refresh" >/dev/null; then
+        echo "  Plex partial scan triggered."
+      else
+        echo "  WARNING: Failed to trigger Plex scan for ${plex_path}"
+      fi
+    else
+      echo "[DRY RUN] Would trigger Plex partial scan for: ${plex_path}"
+    fi
+  done
+fi
+
+if [[ "$DRY_RUN" == "false" && "$UNRAID_NOTIFY" == "true" && "$flagged_total" -gt 0 ]]; then
+  /usr/local/emhttp/webGui/scripts/notify \
+    -e "Radarr Metadata Auditor" \
+    -s "Refreshed ${flagged_total} movie(s), renamed ${renamed_total}" \
+    -d "$notify_log" \
+    -i "normal"
+fi
