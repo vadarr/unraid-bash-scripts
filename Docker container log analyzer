@@ -1,0 +1,53 @@
+#!/bin/bash
+# Description: Monitors Docker container log sizes, alerts on oversized logs, and optionally truncates them.
+
+# --- CONFIGURATION ---
+MAX_SIZE_MB=50           # Alert/truncate threshold in MB
+AUTO_TRUNCATE="false"    # Set to "true" to automatically clear oversized logs
+# ---------------------
+
+MAX_SIZE_BYTES=$((MAX_SIZE_MB * 1024 * 1024))
+OVERSIZED_LIST=""
+COUNT=0
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') - Scanning Docker container logs (threshold: ${MAX_SIZE_MB}MB)..."
+
+# Loop through all containers (running and stopped)
+while IFS='|' read -r NAME LOG_PATH; do
+    # Skip containers without a local json-file log
+    if [ -z "$LOG_PATH" ] || [ ! -f "$LOG_PATH" ]; then
+        continue
+    fi
+
+    SIZE_BYTES=$(stat -c%s "$LOG_PATH" 2>/dev/null)
+    if [ -z "$SIZE_BYTES" ]; then
+        continue
+    fi
+
+    SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
+
+    if [ "$SIZE_BYTES" -ge "$MAX_SIZE_BYTES" ]; then
+        COUNT=$((COUNT + 1))
+        echo "  [OVERSIZED] $NAME: ${SIZE_MB}MB ($LOG_PATH)"
+
+        if [ "$AUTO_TRUNCATE" == "true" ]; then
+            truncate -s 0 "$LOG_PATH"
+            echo "    -> Truncated log for $NAME."
+            OVERSIZED_LIST="${OVERSIZED_LIST}${NAME} (${SIZE_MB}MB - truncated), "
+        else
+            OVERSIZED_LIST="${OVERSIZED_LIST}${NAME} (${SIZE_MB}MB), "
+        fi
+    fi
+done < <(docker ps -a --format '{{.Names}}' | while read -r C; do
+    LP=$(docker inspect --format='{{.LogPath}}' "$C" 2>/dev/null)
+    echo "${C}|${LP}"
+done)
+
+if [ "$COUNT" -gt 0 ]; then
+    # Trim trailing comma and space
+    OVERSIZED_LIST="${OVERSIZED_LIST%, }"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - Found $COUNT container(s) over ${MAX_SIZE_MB}MB: $OVERSIZED_LIST"
+    /usr/local/emhttp/webGui/scripts/notify -e "Docker Log Monitor" -s "Oversized Docker Logs ($COUNT)" -d "Containers over ${MAX_SIZE_MB}MB: ${OVERSIZED_LIST}" -i "warning"
+else
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - All container logs are under ${MAX_SIZE_MB}MB."
+fi
