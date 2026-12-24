@@ -1,0 +1,60 @@
+#!/bin/bash
+# Description: Runs routine Nextcloud occ database and maintenance tasks.
+
+# --- CONFIGURATION ---
+CONTAINER_NAME="nextcloud"
+
+# Container type: "lsio" (LinuxServer.io - most common on Unraid) or "official"
+IMAGE_TYPE="lsio"
+
+# Optional tasks (set to "true" to enable)
+RUN_PREVIEW_GEN="false"   # Requires the "Preview Generator" Nextcloud app
+RUN_FILES_SCAN="false"    # Heavy on large libraries; enable only if needed
+# ---------------------
+
+# Verify the container is running
+if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" != "true" ]; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - ERROR: Container '$CONTAINER_NAME' is not running."
+    /usr/local/emhttp/webGui/scripts/notify -e "Nextcloud Maintenance" -s "Maintenance Skipped" -d "Container '$CONTAINER_NAME' is not running." -i "warning"
+    exit 1
+fi
+
+# Helper to run occ commands based on container image
+run_occ() {
+    echo ">>> Running: occ $*"
+    if [ "$IMAGE_TYPE" == "lsio" ]; then
+        docker exec "$CONTAINER_NAME" occ "$@"
+    else
+        docker exec -u www-data "$CONTAINER_NAME" php occ "$@"
+    fi
+}
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') - Starting Nextcloud occ maintenance..."
+ERRORS=0
+
+# 1. Add any missing database indices, columns, and primary keys
+run_occ db:add-missing-indices || ERRORS=$((ERRORS + 1))
+run_occ db:add-missing-columns || ERRORS=$((ERRORS + 1))
+run_occ db:add-missing-primary-keys || ERRORS=$((ERRORS + 1))
+
+# 2. Run general repair steps (includes mimetype migrations and cleanup)
+run_occ maintenance:repair --include-expensive || ERRORS=$((ERRORS + 1))
+
+# 3. Optional: Pre-generate image/video previews
+if [ "$RUN_PREVIEW_GEN" == "true" ]; then
+    run_occ preview:pre-generate || ERRORS=$((ERRORS + 1))
+fi
+
+# 4. Optional: Rescan files on disk (useful if files are modified outside Nextcloud)
+if [ "$RUN_FILES_SCAN" == "true" ]; then
+    run_occ files:scan --all || ERRORS=$((ERRORS + 1))
+fi
+
+# Report result
+if [ "$ERRORS" -gt 0 ]; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - Maintenance finished with $ERRORS error(s)."
+    /usr/local/emhttp/webGui/scripts/notify -e "Nextcloud Maintenance" -s "Nextcloud Maintenance Errors" -d "Completed with $ERRORS error(s). Check the User Scripts log." -i "alert"
+    exit 1
+else
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - Nextcloud maintenance completed cleanly."
+fi
