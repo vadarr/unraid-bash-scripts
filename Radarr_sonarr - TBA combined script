@@ -176,9 +176,10 @@ if [[ "$ENABLE_SONARR" == "true" ]]; then
       echo "  Triggered rename for ${count} file(s)."
       [[ -n "$rename_cmd_id" ]] && wait_for_command "$SONARR_URL" "$SONARR_API_KEY" "$rename_cmd_id"
       (( renamed_total += count ))
+      sonarr_scan_paths+=("$series_path")
     fi
 
-    sonarr_scan_paths+=("$series_path")
+    
   done < <(echo "$series_json" | jq -r \
     --argjson only_files "$ONLY_WITH_FILES" \
     --argjson check_imdb "$CHECK_IMDB_ID" '
@@ -256,9 +257,10 @@ if [[ "$ENABLE_RADARR" == "true" ]]; then
       echo "  Triggered rename for ${count} file(s)."
       [[ -n "$rename_cmd_id" ]] && wait_for_command "$RADARR_URL" "$RADARR_API_KEY" "$rename_cmd_id"
       (( renamed_total += count ))
+      radarr_scan_paths+=("$movie_path")
     fi
 
-    radarr_scan_paths+=("$movie_path")
+    
   done < <(echo "$movies_json" | jq -r \
     --argjson only_files "$ONLY_WITH_FILES" \
     --argjson check_imdb "$CHECK_IMDB_ID" '
