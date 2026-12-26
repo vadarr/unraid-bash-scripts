@@ -28,10 +28,10 @@ PLEX_TOKEN="YOUR_PLEX_TOKEN"             # Your X-Plex-Token
 
 # --- Audit & Behavior Settings ---
 ONLY_WITH_FILES=true                     # true = only audit shows/movies that have files on disk
-CHECK_IMDB_ID=true                       # Set to false if obscure titles without IMDb IDs create too much noise
+CHECK_IMDB_ID=false                      # false = skip upstream IMDb ID gaps to avoid repeat false alarms
 RENAME_ON_METADATA_FIX=false             # false = only auto-rename TBA files; true = rename any flagged item after refresh
-DRY_RUN=true                             # Set to false to actually refresh, rename, and scan Plex
-UNRAID_NOTIFY=true                       # Send a single Unraid notification at the end
+DRY_RUN=false                            # Set to true to test without renaming or scanning Plex
+UNRAID_NOTIFY=true                       # Send a single Unraid notification only when files are renamed
 COMMAND_TIMEOUT=60                       # Max seconds to wait per Sonarr/Radarr command
 
 # --- Pre-flight checks ---
@@ -64,7 +64,7 @@ wait_for_command() {
     status=$(api_get "$base_url" "$api_key" "command/${cmd_id}" | jq -r '.status // "unknown"')
     if [[ "$status" == "completed" ]]; then
       return 0
-    elif [[ "$status" == "failed" || "$status" == "aborted" ]]; then
+    elif [[ "$status" == "failed" \vert{}\vert{} "$status" == "aborted" ]]; then
       return 1
     fi
     sleep 2
@@ -86,7 +86,7 @@ trigger_plex_scan() {
   local section_id="$1" plex_path="$2"
   [[ "$TRIGGER_PLEX_SCAN" != "true" ]] && return
   if [[ "$DRY_RUN" == "false" ]]; then
-    echo "Triggering targeted Plex scan (Section ${section_id}): ${plex_path}"
+    echo "Triggering targeted Plex scan (Section ${section_id}):${plex_path}"
     if curl -sS --fail --get \
       -H "X-Plex-Token: ${PLEX_TOKEN}" \
       --data-urlencode "path=${plex_path}" \
@@ -96,13 +96,13 @@ trigger_plex_scan() {
       echo "  WARNING: Failed to trigger Plex scan for ${plex_path}"
     fi
   else
-    echo "[DRY RUN] Would trigger Plex partial scan (Section ${section_id}): ${plex_path}"
+    echo "[DRY RUN] Would trigger Plex partial scan (Section ${section_id}):${plex_path}"
   fi
 }
 
 flagged_total=0
 renamed_total=0
-notify_log=""
+renamed_log=""
 
 # ==========================================
 # 1. SONARR METADATA & TBA AUDIT
@@ -133,11 +133,10 @@ if [[ "$ENABLE_SONARR" == "true" ]]; then
     [[ -z "$reasons" ]] && continue
 
     (( flagged_total += 1 ))
-    echo "[Sonarr] Flagged: ${series_title} (ID: ${series_id}) | Issues: ${reasons}"
+    echo "[Sonarr] Flagged: ${series_title} (ID: ${series_id}) \vert{} Issues:${reasons}"
 
     if [[ "$DRY_RUN" == "true" ]]; then
       echo "  [DRY RUN] Would refresh series, check renames, and scan Plex folder."
-      notify_log+="[TV] ${series_title} (${reasons})"$'\n'
       sonarr_scan_paths+=("$series_path")
       continue
     fi
@@ -157,151 +156,4 @@ if [[ "$ENABLE_SONARR" == "true" ]]; then
       ')
     elif [[ -n "$tba_file_ids" ]]; then
       ids_json=$(echo "$tba_file_ids" | jq -R . | jq -s 'map(tonumber)')
-      ready_files=$(echo "$rename_preview" | jq -c --argjson ids "$ids_json" '
-        [ .[]
-          | select(.episodeFileId as $fid | $ids | index($fid))
-          | select(.newPath | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i") | not)
-        ]
-      ')
-    fi
-
-    count=$(echo "$ready_files" | jq 'length')
-    if (( count > 0 )); then
-      while IFS=$'\t' read -r old_path new_path; do
-        echo "  Rename: ${old_path} -> ${new_path}"
-        notify_log+="[TV] ${series_title}: renamed to $(basename "$new_path")"$'\n'
-      done < <(echo "$ready_files" | jq -r '.[] | [.existingPath, .newPath] | @tsv')
-
-      file_ids=$(echo "$ready_files" | jq -c '[.[].episodeFileId]')
-      rename_cmd_id=$(api_post "$SONARR_URL" "$SONARR_API_KEY" "command" "{\"name\":\"RenameFiles\",\"seriesId\":${series_id},\"files\":${file_ids}}" | jq -r '.id // empty')
-      echo "  Triggered rename for ${count} file(s)."
-      [[ -n "$rename_cmd_id" ]] && wait_for_command "$SONARR_URL" "$SONARR_API_KEY" "$rename_cmd_id"
-      (( renamed_total += count ))
-    else
-      notify_log+="[TV] ${series_title}: refreshed (${reasons})"$'\n'
-    fi
-
-    sonarr_scan_paths+=("$series_path")
-  done < <(echo "$series_json" | jq -r \
-    --argjson only_files "$ONLY_WITH_FILES" \
-    --argjson check_imdb "$CHECK_IMDB_ID" '
-    .[]
-    | select(($only_files | not) or ((.statistics.episodeFileCount // 0) > 0))
-    | {
-        id,
-        title,
-        path,
-        reasons: (
-          []
-          + (if ((.overview // "") | length) == 0 then ["overview"] else [] end)
-          + (if ([.images[]? | select(.coverType == "poster")] | length) == 0 then ["poster"] else [] end)
-          + (if (.tvdbId // 0) == 0 then ["tvdbId"] else [] end)
-          + (if ($check_imdb and ((.imdbId // "") | length) == 0) then ["imdbId"] else [] end)
-          + (if (.year // 0) == 0 then ["year"] else [] end)
-        )
-      }
-    | [.id, .title, .path, (.reasons | join(", "))]
-    | @tsv
-  ')
-
-  for s_path in "${sonarr_scan_paths[@]}"; do
-    plex_path=$(map_path "$s_path" "$SONARR_ROOT_PREFIX" "$PLEX_TV_ROOT_PREFIX")
-    trigger_plex_scan "$PLEX_TV_SECTION_ID" "$plex_path"
-  done
-fi
-
-# ==========================================
-# 2. RADARR METADATA & TBA AUDIT
-# ==========================================
-if [[ "$ENABLE_RADARR" == "true" ]]; then
-  echo "=== Auditing Radarr at ${RADARR_URL} (DRY_RUN=${DRY_RUN}) ==="
-  movies_json=$(api_get "$RADARR_URL" "$RADARR_API_KEY" "movie") || {
-    echo "ERROR: Failed to reach Radarr API."
-    movies_json="[]"
-  }
-
-  radarr_scan_paths=()
-
-  while IFS=$'\t' read -r movie_id movie_title movie_path is_tba reasons; do
-    (( flagged_total += 1 ))
-    echo "[Radarr] Flagged: ${movie_title} (ID: ${movie_id}) | Issues: ${reasons}"
-
-    if [[ "$DRY_RUN" == "true" ]]; then
-      echo "  [DRY RUN] Would refresh movie, check renames, and scan Plex folder."
-      notify_log+="[Movie] ${movie_title} (${reasons})"$'\n'
-      radarr_scan_paths+=("$movie_path")
-      continue
-    fi
-
-    cmd_id=$(api_post "$RADARR_URL" "$RADARR_API_KEY" "command" "{\"name\":\"RefreshMovie\",\"movieIds\":[${movie_id}]}" | jq -r '.id // empty')
-    if [[ -n "$cmd_id" ]]; then
-      echo "  Waiting for movie refresh (Command ID: ${cmd_id})..."
-      wait_for_command "$RADARR_URL" "$RADARR_API_KEY" "$cmd_id" || echo "  WARNING: Refresh timed out or failed."
-    fi
-
-    rename_preview=$(api_get "$RADARR_URL" "$RADARR_API_KEY" "rename?movieId=${movie_id}")
-    ready_files="[]"
-
-    if [[ "$RENAME_ON_METADATA_FIX" == "true" || "$is_tba" == "true" ]]; then
-      ready_files=$(echo "$rename_preview" | jq -c '
-        [ .[] | select(.newPath | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i") | not) ]
-      ')
-    fi
-
-    count=$(echo "$ready_files" | jq 'length')
-    if (( count > 0 )); then
-      while IFS=$'\t' read -r old_path new_path; do
-        echo "  Rename: ${old_path} -> ${new_path}"
-        notify_log+="[Movie] ${movie_title}: renamed to $(basename "$new_path")"$'\n'
-      done < <(echo "$ready_files" | jq -r '.[] | [.existingPath, .newPath] | @tsv')
-
-      file_ids=$(echo "$ready_files" | jq -c '[.[].movieFileId]')
-      rename_cmd_id=$(api_post "$RADARR_URL" "$RADARR_API_KEY" "command" "{\"name\":\"RenameFiles\",\"movieId\":${movie_id},\"files\":${file_ids}}" | jq -r '.id // empty')
-      echo "  Triggered rename for ${count} file(s)."
-      [[ -n "$rename_cmd_id" ]] && wait_for_command "$RADARR_URL" "$RADARR_API_KEY" "$rename_cmd_id"
-      (( renamed_total += count ))
-    else
-      notify_log+="[Movie] ${movie_title}: refreshed (${reasons})"$'\n'
-    fi
-
-    radarr_scan_paths+=("$movie_path")
-  done < <(echo "$movies_json" | jq -r \
-    --argjson only_files "$ONLY_WITH_FILES" \
-    --argjson check_imdb "$CHECK_IMDB_ID" '
-    .[]
-    | select(($only_files | not) or .hasFile == true)
-    | ((.movieFile.relativePath // "") | test("(^|[^a-zA-Z])TBA([^a-zA-Z]|$)"; "i")) as $is_tba
-    | {
-        id,
-        title,
-        path,
-        is_tba: $is_tba,
-        reasons: (
-          []
-          + (if ((.overview // "") | length) == 0 then ["overview"] else [] end)
-          + (if ([.images[]? | select(.coverType == "poster")] | length) == 0 then ["poster"] else [] end)
-          + (if ($check_imdb and ((.imdbId // "") | length) == 0) then ["imdbId"] else [] end)
-          + (if (.year // 0) == 0 then ["year"] else [] end)
-          + (if $is_tba then ["TBA filename"] else [] end)
-        )
-      }
-    | select((.reasons | length) > 0)
-    | [.id, .title, .path, (.is_tba | tostring), (.reasons | join(", "))]
-    | @tsv
-  ')
-
-  for m_path in "${radarr_scan_paths[@]}"; do
-    plex_path=$(map_path "$m_path" "$RADARR_ROOT_PREFIX" "$PLEX_MOVIES_ROOT_PREFIX")
-    trigger_plex_scan "$PLEX_MOVIES_SECTION_ID" "$plex_path"
-  done
-fi
-
-echo "=== Done. Flagged: ${flagged_total} | Renamed: ${renamed_total} ==="
-
-if [[ "$DRY_RUN" == "false" && "$UNRAID_NOTIFY" == "true" && "$flagged_total" -gt 0 ]]; then
-  /usr/local/emhttp/webGui/scripts/notify \
-    -e "Sonarr/Radarr Metadata & TBA Auditor" \
-    -s "Flagged ${flagged_total} item(s), renamed ${renamed_total}" \
-    -d "$notify_log" \
-    -i "normal"
-fi
+      ready_files=$(echo "$rename_preview" | jq
